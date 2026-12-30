@@ -1,0 +1,139 @@
+name: Bloodshot Celadon still
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  still:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - name: Install Ubuntu packages and verify public inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -qw avx2 /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo || exit 1
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            clang clang-20 zlib1g-dev rsync unzip curl xz-utils pkg-config libwayland-dev \
+            libxkbcommon-dev libx11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev \
+            libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libpng-dev \
+            libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev mesa-vulkan-drivers \
+            libvulkan-dev vulkan-tools glslc fonts-dejavu-core fonts-liberation fonts-noto-core \
+            python3-pil python3-cryptography
+          sudo useradd -U -m -d /opt/bsproof -s /usr/sbin/nologin bsproof
+          sudo -u bsproof env -i HOME=/opt/bsproof PATH=/usr/bin:/bin bash -seuo pipefail <<'FETCH'
+          cd "$HOME"
+          mkdir inputs
+          cd inputs
+          get() {
+            curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 180 -o "$1" "$2"
+            printf '%s  %s\n' "$3" "$1" | sha256sum -c -
+          }
+          get engine.tgz https://codeload.github.com/anomalyco/bloodshot/tar.gz/refs/tags/v0.1.1 1e275aacd38ab66b57d88f95dccd10a3fa796315ced8316fb4aca9ff0b47427d
+          get compiler.tgz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          get packages.tgz https://github.com/anomalyco/blood/archive/f3fc22cb0beab5bef698feaf274a7d472deb61af.tar.gz c60354962c04f70e8a442c07977edf244d5383e2d626469df023f9e4fc55b4f9
+          get wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+          # Same FFmpeg headers and shared libraries as upstream v0.1.1 release.yml.
+          get ff.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222
+          sha256sum engine.tgz compiler.tgz packages.tgz wgpu.zip ff.tar.xz | tee ../inputs.sha256
+          FETCH
+
+      - name: Build native Blood and reproduce frame 57 without network
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemd-run --quiet --wait --pipe --collect --uid=bsproof --gid=bsproof \
+            -p PrivateNetwork=yes -p PrivateTmp=yes -p ProtectHome=yes -p NoNewPrivileges=yes \
+            -p RuntimeMaxSec=1500 -p WorkingDirectory=/opt/bsproof \
+            /usr/bin/env -i HOME=/opt/bsproof PATH=/usr/bin:/bin LANG=C.UTF-8 CC=clang-20 BLOOD_CC=clang-20 \
+            /bin/bash -seuo pipefail <<'NATIVE'
+          umask 077
+          test "$(id -un)" = bsproof
+          test "$(ls /sys/class/net)" = lo
+          mkdir engine ff runtime
+          export XDG_RUNTIME_DIR="$HOME/runtime"
+          tar -xzf inputs/engine.tgz -C engine --strip-components=1
+          tar -xJf inputs/ff.tar.xz -C ff --strip-components=1 --wildcards '*/include/*' '*/lib/*.so*'
+          unzip -q inputs/wgpu.zip 'include/webgpu/*' 'lib/libwgpu_native.a' -d wgpu
+          test -s ff/include/libavcodec/avcodec.h
+          test -s wgpu/lib/libwgpu_native.a
+          export CPATH="$HOME/ff/include:$HOME/wgpu/include"
+          export LIBRARY_PATH="$HOME/ff/lib:$HOME/wgpu/lib"
+          export LD_LIBRARY_PATH="$HOME/ff/lib"
+          set -- /usr/share/vulkan/icd.d/lvp*.json
+          test "$#" = 1 && test -f "$1" || exit 1
+          export VK_DRIVER_FILES="$1" VK_ICD_FILENAMES="$1" LP_NUM_THREADS=3
+          vulkaninfo --summary > vulkan.txt
+          grep -iE 'deviceName.*(llvmpipe|lavapipe)' vulkan.txt
+          grep -q PHYSICAL_DEVICE_TYPE_CPU vulkan.txt
+          clang-20 --version
+          cd engine
+          test "$(cat scripts/BLOOD_SHA)" = f3fc22cb0beab5bef698feaf274a7d472deb61af
+          # Only the two preverified archives are available to the upstream installer.
+          curl() {
+            local dst='' url=''
+            while (( $# )); do
+              case "$1" in
+                -o) dst=$2; shift ;;
+                https://*) url=$1 ;;
+              esac
+              shift
+            done
+            case "$url" in
+              */blood-0.0.23-linux-x86_64.tar.gz) cp "$HOME/inputs/compiler.tgz" "$dst" ;;
+              */f3fc22cb0beab5bef698feaf274a7d472deb61af.tar.gz) cp "$HOME/inputs/packages.tgz" "$dst" ;;
+              *) return 1 ;;
+            esac
+          }
+          export -f curl
+          bash scripts/install-toolchain.sh
+          unset -f curl
+          export BLOOD_BIN="$PWD/.toolchain/blood-0.0.23-f3fc22cb0/bin/blood"
+          "$BLOOD_BIN" --version | tee ../compiler.txt
+          grep -F '0.0.23' ../compiler.txt
+          test -s src/examples/flagship/celadon.blood
+          ./scripts/bloodshot build celadon
+          sha256sum src/examples/flagship/celadon.blood target/celadon | tee ../film.sha256
+          export FONTCONFIG_FILE="$PWD/scripts/fonts-linux.conf" BLOODSHOT_SPP=4
+          for d in first repeat; do
+            mkdir -p "target/$d"
+            ./target/celadon --size 256x144 --scale 1 --stills "target/$d" --at f57
+            test -s "target/$d/f57.png"
+            echo "$d elapsed_seconds=$SECONDS"
+          done
+          python3 - <<'PY'
+          from PIL import Image, ImageStat
+          from pathlib import Path
+          from hashlib import sha256
+          from base64 import b64encode
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
+          import json
+          def rgb(d):
+              with Image.open('target/'+d+'/f57.png') as im:
+                  if im.format!='PNG' or im.size!=(256,144): raise ValueError('invalid frame')
+                  im=im.convert('RGB')
+                  if max(ImageStat.Stat(im).stddev)<3: raise ValueError('flat frame')
+                  return im.tobytes()
+          pixels=rgb('first')
+          if pixels!=rgb('repeat'): raise ValueError('decoded repeat mismatch')
+          png=Path('target/first/f57.png').read_bytes()
+          info=dict(engine='Bloodshot v0.1.1',compiler=Path('../compiler.txt').read_text().strip(),
+                    fixture='celadon',frame=57,size=[256,144],spp=4,repeats=2,
+                    device=[s.strip() for s in Path('../vulkan.txt').read_text().splitlines() if 'deviceName' in s],
+                    inputs=Path('../inputs.sha256').read_text(),film=Path('../film.sha256').read_text(),
+                    rgb_sha256=sha256(pixels).hexdigest(),png_sha256=sha256(png).hexdigest())
+          msg=json.dumps(info,sort_keys=True,separators=(',',':')).encode()
+          k=Ed25519PrivateKey.generate()
+          sig=k.sign(msg)
+          k.public_key().verify(sig,msg)
+          print('PROOF',msg.decode())
+          print('ED25519_PUBLIC',b64encode(k.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)).decode())
+          print('ED25519_SIGNATURE',b64encode(sig).decode())
+          if len(png)<=131072:
+              data=b64encode(png).decode()
+              for i in range(0,len(data),4096): print('PNG64',i//4096,data[i:i+4096])
+          print('PASS Celadon f57')
+          PY
+          NATIVE
