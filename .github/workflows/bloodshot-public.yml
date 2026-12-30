@@ -37,6 +37,25 @@ jobs:
           # Same FFmpeg headers and shared libraries as upstream v0.1.1 release.yml.
           get ff.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222
           sha256sum engine.tgz compiler.tgz packages.tgz wgpu.zip ff.tar.xz | tee ../inputs.sha256
+          cd "$HOME"
+          mkdir sdk
+          tar -xJf inputs/ff.tar.xz -C sdk --strip-components=1 --wildcards '*/include/*.h' '*/lib/*.so*'
+          unzip -q inputs/wgpu.zip 'include/webgpu/*.h' 'lib/libwgpu_native.a' -d sdk
+          cd sdk
+          test -s include/webgpu/webgpu.h
+          test -s include/webgpu/wgpu.h
+          test -s include/libavcodec/avcodec.h
+          test -s lib/libwgpu_native.a
+          # Allow only SDK headers, the static WebGPU archive and FFmpeg shared objects.
+          python3 - <<'SDK'
+          import pathlib as p, re
+          for f in p.Path('.').rglob('*'):
+              if f.is_dir() and not f.is_symlink(): continue
+              if not re.fullmatch(r'include/(webgpu|libav(codec|device|filter|format|util)|libsw(resample|scale)|libpostproc)/[\w.-]+\.h|lib/(libwgpu_native\.a|lib(av(codec|device|filter|format|util)|sw(resample|scale)|postproc)\.so(\.\d+)*)', str(f)):
+                  raise ValueError(f)
+              if not f.is_file() or not f.resolve().is_relative_to(f.parent.absolute()):
+                  raise ValueError(f)
+          SDK
           FETCH
 
       - name: Build native Blood and reproduce frame 57 without network
@@ -45,22 +64,29 @@ jobs:
           set -euo pipefail
           sudo systemd-run --quiet --wait --pipe --collect --uid=bsproof --gid=bsproof \
             -p PrivateNetwork=yes -p PrivateTmp=yes -p ProtectHome=yes -p NoNewPrivileges=yes \
+            -p 'BindReadOnlyPaths=/opt/bsproof/sdk/include:/usr/local/include /opt/bsproof/sdk/lib:/usr/local/lib' \
             -p RuntimeMaxSec=1500 -p WorkingDirectory=/opt/bsproof \
             /usr/bin/env -i HOME=/opt/bsproof PATH=/usr/bin:/bin LANG=C.UTF-8 CC=clang-20 BLOOD_CC=clang-20 \
             /bin/bash -seuo pipefail <<'NATIVE'
           umask 077
           test "$(id -un)" = bsproof
           test "$(ls /sys/class/net)" = lo
-          mkdir engine ff runtime
+          mkdir engine runtime
           export XDG_RUNTIME_DIR="$HOME/runtime"
           tar -xzf inputs/engine.tgz -C engine --strip-components=1
-          tar -xJf inputs/ff.tar.xz -C ff --strip-components=1 --wildcards '*/include/*' '*/lib/*.so*'
-          unzip -q inputs/wgpu.zip 'include/webgpu/*' 'lib/libwgpu_native.a' -d wgpu
-          test -s ff/include/libavcodec/avcodec.h
-          test -s wgpu/lib/libwgpu_native.a
-          export CPATH="$HOME/ff/include:$HOME/wgpu/include"
-          export LIBRARY_PATH="$HOME/ff/lib:$HOME/wgpu/lib"
-          export LD_LIBRARY_PATH="$HOME/ff/lib"
+          # Clang and ld must find the SDK even under a sanitized subprocess environment.
+          export LD_LIBRARY_PATH=/usr/local/lib
+          env -i PATH=/usr/bin:/bin clang-20 -x c - -o link-check \
+            -Wl,--no-as-needed -lwgpu_native -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample <<'PROBE'
+          #include <webgpu/webgpu.h>
+          #include <webgpu/wgpu.h>
+          #include <libavcodec/avcodec.h>
+          #if LIBAVCODEC_VERSION_MAJOR != 62
+          #error Wrong FFmpeg headers
+          #endif
+          int main(void) { return avcodec_version() >> 16 != 62; }
+          PROBE
+          ./link-check
           set -- /usr/share/vulkan/icd.d/lvp*.json
           test "$#" = 1 && test -f "$1" || exit 1
           export VK_DRIVER_FILES="$1" VK_ICD_FILENAMES="$1" LP_NUM_THREADS=3
@@ -94,6 +120,8 @@ jobs:
           grep -F '0.0.23' ../compiler.txt
           test -s src/examples/flagship/celadon.blood
           ./scripts/bloodshot build celadon
+          ldd target/celadon | tee ../linked.txt
+          if grep -Fq 'not found' ../linked.txt; then exit 1; fi
           sha256sum src/examples/flagship/celadon.blood target/celadon | tee ../film.sha256
           export FONTCONFIG_FILE="$PWD/scripts/fonts-linux.conf" BLOODSHOT_SPP=4
           for d in first repeat; do
